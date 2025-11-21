@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,6 +48,16 @@
 #define SYNC_SAMPLE 0x00
 #define READ_SAMPLED_VALUES 0x20
 
+#define MAX_MODULES 16
+
+// Min absolute voltage to enable balancing.
+// 44564 = 3.4V, 52428 = 4.0V, 53738 = 4.1V, 54525 = 4.16V
+#define BALANCE_MIN 44564
+// Min difference to enable balancing. 131 = 10mV
+#define BALANCE_DIFF 20
+// Number of cells per module to bleed simultaneously
+#define MAX_BALANCE_CELLS 2
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -63,6 +73,23 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
+// Buffers for received data
+uint8_t rx_data_buffer[128];
+
+// Other global variables
+uint8_t error_count = 0;
+uint16_t balance_threshold = 0;
+uint16_t cell_voltage[MAX_MODULES][16];
+uint16_t aux_voltage[MAX_MODULES][8];
+uint16_t balance_bitmap[MAX_MODULES];
+uint32_t pack_voltage = 0;
+
+// Variables for balancing process and reporting
+uint16_t max_voltage;
+uint16_t min_voltage;
+uint16_t max_temperature;
+uint16_t min_temperature;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -72,7 +99,7 @@ static void MX_USART1_UART_Init(void);
 static void MX_FDCAN1_Init(void);
 static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+#define PUTCHAR_PROTOTYPE int __io_putchar(int ch)
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -122,6 +149,22 @@ void send_command_directed_with_response(uint8_t target, uint8_t reg, uint8_t* d
   HAL_UART_Transmit(&huart2, (uint8_t*)&crc, 2, 1000);
 }
 
+// Send a command string
+void send_command_directed_without_response(uint8_t target, uint8_t reg, uint8_t* data, uint8_t length) {
+  // Generate a full command with a header, target register and supplied data
+  uint8_t command[length+3];
+  command[0] = CMD_SINGLE_DEVICE | CMD_WITHOUT_RESPONSE | length;
+  command[1] = target;
+  command[2] = reg;
+  for(int n=0; n<length; n++) command[n+3] = data[n];
+  // Send full command
+  HAL_UART_Transmit(&huart2, command, length + 3, 1000);
+
+  // Calculate and send CRC16
+  uint16_t crc = crc16(command, length+3);
+  HAL_UART_Transmit(&huart2, (uint8_t*)&crc, 2, 1000);
+}
+
 // Configure all daisychained packs with sequential addresses
 void configure() {
 	  // Enable Differential Interfaces
@@ -134,13 +177,6 @@ void configure() {
 	  for (int n = 0; n < 16; n++) {
 		  send_command_broadcast_without_response(REG_ADDR, (uint8_t[]){n}, 1);
 	  }
-
-	  // Set discharge timeout (1min, all modules)
-	  send_command_broadcast_without_response(REG_CBCONFIG, (uint8_t[]){(2 << 4) | (1 << 3)}, 1);
-	  // Disable discharge (all modules)
-	  send_command_broadcast_without_response(REG_CBENBL, (uint8_t[]){0, 0}, 2);
-	  // Set communication timeout (10s) (all modules)
-	  send_command_broadcast_without_response(REG_CTO, (uint8_t[]){(6 << 4)}, 1);
 }
 
 // Wake up the chain of devices by asserting WAKEUP pin for 10ms
@@ -186,22 +222,18 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   HAL_GPIO_WritePin(BQ_PWR_EN_GPIO_Port, BQ_PWR_EN_Pin, 1);
+softreset:
   wakeup();
   HAL_Delay(10);
   configure();
 
-  // Trigger all devices to sample
-  send_command_broadcast_without_response(REG_CMD, (uint8_t[]){SYNC_SAMPLE, 0xFF, 0xFF, 0xFF, 0x00, 0x04}, 6);
-  HAL_Delay(10);
-
-  // Read data from each device, for now we just dump the raw data to UART1
-  for(int target=1; target<7; target++) {
-	  send_command_directed_with_response(target, REG_CMD, (uint8_t[]){READ_SAMPLED_VALUES}, 1);
-
-	  uint8_t rx_buff[64];
-	  HAL_UART_Receive(&huart2, rx_buff, 51, 1000);
-	  HAL_UART_Transmit(&huart1, rx_buff+1, 32, 1000);
-  }
+//		  // Set discharge timeout (1min, all modules)
+//		  send_command_broadcast_without_response(REG_CBCONFIG, (uint8_t[]){(2 << 4) | (1 << 3)}, 1);
+//		  // Disable discharge (all modules)
+//		  send_command_broadcast_without_response(REG_CBENBL, (uint8_t[]){0, 0}, 2);
+//		  // Set communication timeout (10s) (all modules)
+//		  send_command_broadcast_without_response(REG_CTO, (uint8_t[]){(6 << 4)}, 1);
+//		  while (1);
 
   /* USER CODE END 2 */
 
@@ -212,9 +244,95 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	HAL_Delay(1000);
     HAL_GPIO_TogglePin(LED_G_GPIO_Port,LED_G_Pin);
-//
+    // Set discharge timeout (1min, all modules)
+    send_command_broadcast_without_response(REG_CBCONFIG, (uint8_t[]){(2 << 4) | (1 << 3)}, 1);
+    // Disable discharge (all modules)
+    send_command_broadcast_without_response(REG_CBENBL, (uint8_t[]){0, 0}, 2);
+    // Set communication timeout (10s) (all modules)
+    send_command_broadcast_without_response(REG_CTO, (uint8_t[]){(6 << 4)}, 1);
+
+    // Trigger all devices to sample
+    send_command_broadcast_without_response(REG_CMD, (uint8_t[]){SYNC_SAMPLE, 0xFF, 0xFF, 0xFF, 0x00, 0x04}, 6);
+    HAL_Delay(10);
+
+    pack_voltage = 0;
+    max_voltage = 0;
+    min_voltage = 65535;
+
+    // Read and process data from each module
+    for(int module=1; module<7; module++) {
+  	  send_command_directed_with_response(module, REG_CMD, (uint8_t[]){READ_SAMPLED_VALUES}, 1);
+
+  	  uint8_t rx_data_buffer[64];
+  	  int received = HAL_UART_Receive(&huart2, rx_data_buffer, 51, 1000);
+        uint16_t rx_crc = crc16(rx_data_buffer, 51);
+        if (received == 0 && rx_crc == 0) {
+          for (int cell = 0; cell < 16; cell++) {
+            // nb. Cells are in reverse, cell 16 is reported first
+            cell_voltage[module][cell] = rx_data_buffer[(15 - cell) * 2 + 1] << 8 | rx_data_buffer[(15 - cell) * 2 + 2];
+            pack_voltage += cell_voltage[module][cell];
+            if (cell_voltage[module][cell] > max_voltage) max_voltage = cell_voltage[module][cell];
+            if (cell_voltage[module][cell] < min_voltage) min_voltage = cell_voltage[module][cell];
+            //printf("Module %u Cell %u: %f\n", module, cell, (float)cell_voltage[module][cell] / 13107.f);
+          }
+        } else {
+          printf("RX Error\n");
+          goto softreset;
+        }
+    }
+    printf("Pack: %f\n",(float)pack_voltage /  13107.f);
+    printf("Max: %f\n",(float)max_voltage /  13107.f);
+    printf("Min: %f\n",(float)min_voltage /  13107.f);
+
+    // Work out if balancing is required
+    if (max_voltage > BALANCE_MIN) {
+      if (max_voltage > min_voltage + BALANCE_DIFF) {  // Min cell + 10mV
+        // At least one cell is overcharged, lets balance!
+        balance_threshold = min_voltage + BALANCE_DIFF;                        // Min cell + 10mV
+        if (balance_threshold < BALANCE_MIN) balance_threshold = BALANCE_MIN;  // No less than BALANCE_MIN
+      } else {
+        // Cells are balanced
+        balance_threshold = 0;
+      }
+    } else {
+      // Under balancing threshold
+      balance_threshold = 0;
+    }
+
+    printf("Balance: %f\n",(float)balance_threshold /  13107.f);
+
+    // Balancing
+    for (int module = 1; module < 7; module++) {
+      balance_bitmap[module] = 0;
+      // Only balance if conditions are appropriate
+      if (balance_threshold) {
+        // Add up to MAX_BALANCE_CELLS to balancing bitmap
+        for (int n = 0; n < MAX_BALANCE_CELLS; n++) {
+          uint16_t max_v = 0;
+          int8_t selected_cell = 0;
+          // Loop over each cell
+          for (int cell = 0; cell < 16; cell++) {
+            // Ignore cell if already balancing
+            if (balance_bitmap[module] & (1 << cell)) continue;
+            // If cell is highest cell so far, provisionally select it
+            if (cell_voltage[module][cell] > balance_threshold) {
+              if (cell_voltage[module][cell] > max_v) {
+                selected_cell = cell + 1;
+                max_v = cell_voltage[module][cell];
+              }
+            }
+          }
+          // Add selected candidate to final bitmap
+          if (selected_cell) balance_bitmap[module] |= (1 << (selected_cell - 1));
+        }
+        printf("Module %u: %X\n", module, balance_bitmap[module]);
+        send_command_directed_without_response(module, REG_CBENBL, (uint8_t[]){balance_bitmap[module] >> 8, balance_bitmap[module]}, 2);
+      }
+    }
+
+    printf("\n");
+    HAL_Delay(2000);
   }
   /* USER CODE END 3 */
 }
@@ -456,7 +574,14 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+PUTCHAR_PROTOTYPE
+{
+  /* Place your implementation of fputc here */
+  /* e.g. write a character to the USART1 and Loop until the end of transmission */
+  HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 0xFFFF);
 
+  return ch;
+}
 /* USER CODE END 4 */
 
 /**
