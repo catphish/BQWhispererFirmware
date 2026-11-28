@@ -268,22 +268,23 @@ softreset:
   	  int received = HAL_UART_Receive(&huart2, rx_data_buffer, 51, 1000);
         uint16_t rx_crc = crc16(rx_data_buffer, 51);
         if (received == 0 && rx_crc == 0) {
+          printf("Module %u:", module);
           for (int cell = 0; cell < 16; cell++) {
             // nb. Cells are in reverse, cell 16 is reported first
             cell_voltage[module][cell] = rx_data_buffer[(15 - cell) * 2 + 1] << 8 | rx_data_buffer[(15 - cell) * 2 + 2];
             pack_voltage += cell_voltage[module][cell];
             if (cell_voltage[module][cell] > max_voltage) max_voltage = cell_voltage[module][cell];
             if (cell_voltage[module][cell] < min_voltage) min_voltage = cell_voltage[module][cell];
-            //printf("Module %u Cell %u: %f\n", module, cell, (float)cell_voltage[module][cell] / 13107.f);
+            printf(" %f", (float)cell_voltage[module][cell] / 13107.f);
           }
+          printf("\n");
         } else {
           printf("RX Error\n");
           goto softreset;
         }
     }
-    printf("Pack: %f\n",(float)pack_voltage /  13107.f);
-    printf("Max: %f\n",(float)max_voltage /  13107.f);
-    printf("Min: %f\n",(float)min_voltage /  13107.f);
+    //printf("Pack: %f\n",(float)pack_voltage /  13107.f);
+    printf("Max: %f Min: %f\n",(float)max_voltage /  13107.f, (float)min_voltage /  13107.f);
 
     // Work out if balancing is required
     if (max_voltage > BALANCE_MIN) {
@@ -300,7 +301,10 @@ softreset:
       balance_threshold = 0;
     }
 
-    printf("Balance: %f\n",(float)balance_threshold /  13107.f);
+    if(balance_threshold)
+    	printf("Balancing to: %f\n",(float)balance_threshold /  13107.f);
+    else
+    	printf("Not balancing\n");
 
     // Balancing
     for (int module = 1; module < 7; module++) {
@@ -326,7 +330,7 @@ softreset:
           // Add selected candidate to final bitmap
           if (selected_cell) balance_bitmap[module] |= (1 << (selected_cell - 1));
         }
-        printf("Module %u: %X\n", module, balance_bitmap[module]);
+        //printf("Module %u: %X\n", module, balance_bitmap[module]);
         send_command_directed_without_response(module, REG_CBENBL, (uint8_t[]){balance_bitmap[module] >> 8, balance_bitmap[module]}, 2);
       }
     }
